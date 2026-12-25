@@ -9,7 +9,7 @@ import pytest
 
 from restore_drill.checks import CheckError, load_checks
 from restore_drill.demo import CHECKS, START, Shop, build, copy_table_by_table, dump
-from restore_drill.drill import drill, examine, fingerprint, restore
+from restore_drill.drill import DrillError, drill, examine, fingerprint, restore
 
 RULES = load_checks(CHECKS)
 HOUR = timedelta(hours=1)
@@ -212,6 +212,102 @@ def test_records_newer_than_the_backup_are_a_problem(shop, tmp_path):
     assert any("newer than the backup" in p for p in result.problems)
 
 
+def last_order_at(shop, tmp_path, time):
+    return edited(shop, tmp_path, f"UPDATE orders SET at = '{time}' WHERE id = 300")
+
+
+def test_the_time_in_a_name_covers_its_whole_minute(shop, tmp_path):
+    """`date +%H-%M` drops the seconds, and a busy shop sells in every one of them."""
+    assert shop.now == START  # So the name says 05-00.
+    late = last_order_at(shop, tmp_path, "2026-03-02T05:00:59.999")
+    assert result_of(late).usable, result_of(late).problems
+    too_late = last_order_at(shop, tmp_path, "2026-03-02T05:01:00")
+    assert any("newer than the backup" in p for p in result_of(too_late).problems)
+
+
+def test_an_older_backup_is_tried_if_its_last_seconds_could_be_better(shop, tmp_path):
+    good = last_order_at(shop, tmp_path, "2026-03-02T05:00:12")
+    shop.now += HOUR
+    stuck = last_order_at(shop, tmp_path, "2026-03-02T05:00:05")
+    report = drill(good.parent, RULES, stop_early=True)
+    assert [r.path for r in report.results] == [stuck, good]
+    assert report.best is not None and report.best.path == good
+
+
+@pytest.mark.parametrize("zone", ["Z", "+01:00"])
+def test_a_record_time_with_a_zone_cannot_be_judged(shop, tmp_path, zone):
+    path = last_order_at(shop, tmp_path, f"2026-03-02T04:59:42{zone}")
+    with pytest.raises(DrillError, match="time zone"):
+        result_of(path)
+
+
+def test_backups_from_after_the_loss_are_left_out(shop, tmp_path):
+    folder = tmp_path / "backups"
+    good = save(folder, shop.now, dump(shop.db))
+    for _ in range(2):
+        shop.work(60)
+        save(folder, shop.now, dump(shop.db))
+    report = drill(folder, RULES, at=START + HOUR / 2)
+    assert [r.path for r in report.results] == [good]
+    assert report.left_out == 2
+    # A name from the same minute may still be from after the loss. Then the records tell.
+    late = last_order_at(shop, tmp_path, "2026-03-02T07:00:12")
+    report = drill(folder, RULES, at=START + 2 * HOUR)
+    assert report.results[0].path == late
+    assert any("after the loss" in p for p in report.results[0].problems)
+    assert report.best is not None and report.best.usable
+
+
+def rules(tmp_path, sql, newest="SELECT max(at) FROM orders"):
+    path = tmp_path / "rules.toml"
+    path.write_text(f'newest_record = "{newest}"\n[[check]]\nname = "mine"\nsql = "{sql}"\n')
+    return load_checks(path)
+
+
+@pytest.mark.parametrize("nothing", ["-- todo", "", " ; "])
+def test_a_rule_that_asks_nothing_is_refused(shop, tmp_path, nothing):
+    backup = save(tmp_path / "backups", shop.now, dump(shop.db))
+    with pytest.raises(DrillError, match='"mine" returns no columns'):
+        drill(backup.parent, rules(tmp_path, nothing))
+    with pytest.raises(DrillError, match='"newest_record" returns no columns'):
+        drill(backup.parent, rules(tmp_path, "SELECT 1 WHERE 0", newest=nothing))
+
+
+def test_a_virtual_table_is_refused_with_the_reason(shop, tmp_path):
+    shop.db.execute("CREATE VIRTUAL TABLE search USING fts5(name)")
+    result = result_of(save(tmp_path / "backups", shop.now, dump(shop.db)))
+    assert "virtual tables" in result.problems[0]
+
+
+def test_a_small_dump_cannot_fill_the_disk(shop, tmp_path, monkeypatch):
+    monkeypatch.setattr("restore_drill.drill.LARGEST_DATABASE", 1_000_000)
+    good = save(tmp_path / "backups", shop.now, dump(shop.db))
+    assert result_of(good).usable
+    big = "BEGIN; CREATE TABLE t (x); INSERT INTO t VALUES (zeroblob(2000000)); COMMIT;"
+    result = result_of(save(tmp_path / "backups", shop.now, big))
+    assert "larger than" in result.problems[0]
+
+
+ENDLESS = """
+BEGIN;
+CREATE VIEW orders AS
+WITH RECURSIVE r (at) AS (SELECT 1 UNION ALL SELECT at + 1 FROM r) SELECT at FROM r;
+COMMIT;
+"""
+
+
+def test_a_dump_cannot_keep_the_drill_busy_forever(shop, tmp_path, monkeypatch):
+    monkeypatch.setattr("restore_drill.drill.LONGEST", timedelta(seconds=0.2))
+    slow = "INSERT INTO products SELECT NULL, 'x', 1, 1, 1 FROM orders a, orders b, orders c;"
+    loading = result_of(save(tmp_path / "backups", shop.now, dump(shop.db) + slow))
+    assert "takes longer than" in loading.problems[0]
+
+    endless = save(tmp_path / "backups", shop.now, ENDLESS)
+    assert "takes longer than" in result_of(endless).problems[0]
+    checks = rules(tmp_path, "SELECT at FROM orders", newest="SELECT '2026-03-02T04:00'")
+    assert "mine: it takes longer than" in drill(endless.parent, checks).results[0].problems[0]
+
+
 def test_nothing_is_changed_and_nothing_is_left_behind(tmp_path):
     demo = build(tmp_path / "demo", orders=300)
     before = fingerprint(tmp_path)
@@ -241,6 +337,7 @@ def test_checks_can_only_read(shop, tmp_path, sql):
         "newest_record = 1",
         'newest_record = "x"',
         'newest_record = "x"\ncheck = []',
+        'newest_record = "x"\ncheck = ["y"]',
         'newest_record = "x"\n[[check]]\nname = "y"',
     ],
 )

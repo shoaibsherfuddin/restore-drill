@@ -42,7 +42,8 @@ def load_checks(path: Path) -> Checks:
         raise CheckError(f"{path} has no [[check]], so every backup that opens would look usable")
     checks = []
     for row in rows:
-        if not isinstance(row.get("name"), str) or not isinstance(row.get("sql"), str):
+        name, sql = (row.get("name"), row.get("sql")) if isinstance(row, dict) else (None, None)
+        if not isinstance(name, str) or not isinstance(sql, str):
             raise CheckError(f'each [[check]] in {path} needs a "name" and "sql"')
-        checks.append(Check(row["name"], row["sql"]))
+        checks.append(Check(name, sql))
     return Checks(newest, timedelta(minutes=quiet), tuple(checks))

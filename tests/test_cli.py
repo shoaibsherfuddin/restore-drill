@@ -43,6 +43,27 @@ def test_verify_exits_by_what_it_found(built, tmp_path, capsys):
     assert "No usable backup" in capsys.readouterr().out
 
 
+def test_a_loss_before_the_backup_does_not_count_as_no_loss(built, capsys):
+    args = ["verify", str(built.backups), "--checks", str(CHECKS), "--max-loss", "60"]
+    assert cli.main([*args, "--at", "2026-03-02T07:30"]) == 0
+    out = capsys.readouterr().out
+    assert "Left out, named after 2026-03-02 07:30:00: 4" in out
+    assert re.search(r"Newest usable: .*07-00", out)
+    assert re.search(r"Data loss at 2026-03-02 07:30:00: 3\d min", out)
+    assert cli.main([*args, "--at", "2026-03-02T05:30"]) == 1
+    out = capsys.readouterr().out
+    assert "Left out, named after 2026-03-02 05:30:00: 6" in out
+    assert "No usable backup" in out
+
+
+def test_a_backup_that_cannot_be_read_is_not_judged(built, tmp_path, capsys):
+    path = tmp_path / "shop-2026-03-02T08-00.sql.gz"
+    shutil.copy(built.backups / path.name, path)
+    path.chmod(0)
+    assert cli.main(["verify", str(tmp_path), "--checks", str(CHECKS)]) == 2
+    assert f"Permission denied: '{path}'" in capsys.readouterr().err
+
+
 def test_verify_refuses_what_it_cannot_judge(built, tmp_path, capsys):
     (tmp_path / "empty").mkdir()
     (tmp_path / "odd").mkdir()
@@ -53,6 +74,7 @@ def test_verify_refuses_what_it_cannot_judge(built, tmp_path, capsys):
         [str(tmp_path / "odd"), "--checks", str(CHECKS)],
         [str(built.backups), "--checks", str(tmp_path / "none.toml")],
         [str(built.backups), "--checks", str(CHECKS), "--at", "noon"],
+        [str(built.backups), "--checks", str(CHECKS), "--at", "2026-03-02T12:00Z"],
         [str(built.backups), "--checks", str(CHECKS), "--max-loss", "60"],
     ):
         assert cli.main(["verify", *args]) == 2

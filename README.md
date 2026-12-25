@@ -44,7 +44,11 @@ For your own SQLite dumps (`sqlite3 shop.db .dump | gzip > shop-2026-03-02T08-00
 uv run restore-drill verify BACKUPS --checks checks.toml --at 2026-03-02T12:00 --max-loss 60
 ```
 
-It exits with 0 if there is a usable backup within the allowed loss, 1 if not, and 2 if it cannot judge. So a scheduled job can run the drill long before anybody needs the answer.
+**File names and records must use the same clock and time zone.** SQLite's `CURRENT_TIMESTAMP` is UTC, for example, so those backups need names from `date -u`. Times that carry a zone, like `08:00Z`, are refused. A name has no seconds, so it stands for its whole minute.
+
+With `--at`, backups named after that moment are left out, because they may already hold the damage. The output says how many.
+
+It exits with 0 if there is a usable backup within the allowed loss, 1 if not, and 2 if it cannot judge, for example because it may not read a file. So a scheduled job can run the drill long before anybody needs the answer.
 
 ## How the 10:00 backup went wrong
 
@@ -62,7 +66,7 @@ Every line still finds its order, because the orders were copied last. So the fo
 
 1. **Restore**: unpack the dump and run it in a new temporary database.
 2. **SQLite**: `integrity_check` and `foreign_key_check`.
-3. **Your rules**: queries that return wrong rows, in [a small TOML file](src/restore_drill/shop-checks.toml).
+3. **Your rules**: queries that return wrong rows, in [a small TOML file](src/restore_drill/shop-checks.toml). A rule that is only a comment is refused, because it would always pass.
 4. **The newest record**, taken from the data. The 09:00 backup is complete and correct, but it was made from a replica that stopped at 05:00. The name says nothing about that.
 
 `verify` starts with the latest file and stops when no older one can be better. That is not the first usable one: after 09:00 it still tries 08:00, which reaches three hours further.
@@ -79,7 +83,7 @@ They do not depend on each other. With ten times as many orders (`--orders 20000
 ## Safety
 
 - The source and the backups are only read. Their SHA-256 and time of change are compared before and after.
-- **A dump is a program.** Running one could also write to other files, for example with `ATTACH` or `VACUUM INTO`. The restore allows only what a dump needs and refuses the rest, and the tests try it.
+- **A dump is a program.** Running one could also write to other files, for example with `ATTACH` or `VACUUM INTO`. The restore allows only tables, indexes, views, triggers and their rows, and the tests try the rest. A dump that would fill the disk or run an endless query is stopped.
 - Your rules can only read.
 - The demo removes an old `./demo` folder only if the demo made it.
 
@@ -89,6 +93,7 @@ They do not depend on each other. With ten times as many orders (`--orders 20000
 - If the latest records are missing completely, the backup looks like an older one. That is reported as data loss and not as an error.
 - Only gzip-compressed SQL dumps of SQLite. The idea carries over to other databases, the code does not.
 - The restore time covers unpacking and loading. In a real incident, noticing, deciding and fetching the backup usually take longer.
-- A dump is loaded into memory, and more than 2 GB is refused.
+- Databases with virtual tables, such as FTS5 search, are always reported as not usable, because their dumps write to SQLite's own tables.
+- A dump is loaded into memory. More than 2 GB of SQL or a restored database of more than 4 GB is refused. So is a backup with a query that is still running after ten minutes of restoring or of checking.
 
 MIT license.

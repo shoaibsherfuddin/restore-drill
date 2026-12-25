@@ -44,7 +44,11 @@ def verify(args: argparse.Namespace) -> int:
         at = datetime.fromisoformat(args.at) if args.at else None
     except ValueError as error:
         raise DrillError(f"{args.at} is not a time like 2026-03-02T12:00") from error
-    report = drill(args.folder, load_checks(args.checks), stop_early=not args.all)
+    if at and at.tzinfo:
+        raise DrillError(f"--at {args.at} has a time zone, but the names of the backups have none")
+    report = drill(args.folder, load_checks(args.checks), stop_early=not args.all, at=at)
+    if report.left_out:
+        print(f"Left out, named after {at}: {report.left_out}")
     show(report)
     if not report.unchanged:
         print("The backups changed during the drill. Something else is writing to them.")
@@ -94,6 +98,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         return demo(args.orders) if args.command == "demo" else verify(args)
-    except (CheckError, DemoError, DrillError) as error:
+    except (CheckError, DemoError, DrillError, OSError) as error:
         print(f"restore-drill: {error}", file=sys.stderr)
         return 2
