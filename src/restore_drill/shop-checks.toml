@@ -1,0 +1,32 @@
+# What must be true in a usable backup of the invented shop.
+
+# The time of the newest record. This, and not the name of the file, is how far a backup gets you.
+newest_record = "SELECT max(at) FROM orders"
+# A longer time than this between the newest record and the time in the file name is reported.
+quiet_minutes = 30
+
+# Each query returns the rows that are wrong.
+[[check]]
+name = "an order costs as much as its lines"
+sql = """
+SELECT o.id FROM orders o LEFT JOIN order_lines l ON l.order_id = o.id
+GROUP BY o.id HAVING o.cents <> coalesce(sum(l.quantity * l.cents), 0)
+"""
+
+[[check]]
+name = "every order has exactly one payment, of the same amount"
+sql = """
+SELECT o.id FROM orders o LEFT JOIN payments p ON p.order_id = o.id
+GROUP BY o.id HAVING count(p.id) <> 1 OR sum(p.cents) <> o.cents
+"""
+
+[[check]]
+name = "stock is what was delivered minus what was sold"
+sql = """
+SELECT p.id FROM products p
+WHERE p.stock <> p.delivered - (SELECT coalesce(sum(quantity), 0) FROM order_lines WHERE product_id = p.id)
+"""
+
+[[check]]
+name = "order numbers have no gaps"
+sql = "SELECT id FROM orders WHERE id > 1 AND id - 1 NOT IN (SELECT id FROM orders)"
